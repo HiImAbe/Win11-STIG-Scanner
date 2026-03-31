@@ -1,0 +1,767 @@
+# =============================================================================
+# STIG Windows 11 Compliance Scanner & Remediator
+# =============================================================================
+# PowerShell 5.1 framework for scanning Windows 11 systems against DISA STIG
+# findings, generating CKL checklists, and optionally auto-remediating Open
+# findings.
+#
+# SETUP:
+#   1. Download Windows 11 STIG from https://public.cyber.mil/stigs/downloads/
+#   2. Import the XCCDF into STIG Viewer, create a blank checklist, save as .ckl
+#   3. Place that .ckl file as your template
+#   4. Add Vuln IDs to the JSON config in Section 4
+#   5. Run:
+#        .\STIG-Win11-Scanner.ps1 -ComputerName "PC01" -TemplatePath ".\Win11.ckl"
+#        .\STIG-Win11-Scanner.ps1 -ComputerName "PC01","PC02" -TemplatePath ".\Win11.ckl" -Remediate
+#
+# =============================================================================
+
+param(
+    [Parameter(Mandatory)]
+    [string[]]$ComputerName,
+
+    [Parameter(Mandatory)]
+    [string]$TemplatePath,
+
+    [string]$OutputFolder = "$PSScriptRoot\Output",
+
+    [switch]$Remediate
+)
+
+
+# =============================================================================
+# SECTION 1: CKL FUNCTIONS
+# =============================================================================
+
+function Update-STIGCKL {
+    param(
+        [Parameter(Mandatory)][xml]$Ckl,
+        [Parameter(Mandatory)][string]$VulnID,
+        [Parameter(Mandatory)]
+        [ValidateSet('Open','NotAFinding','Not_Applicable','Not_Reviewed')]
+        [string]$Status,
+        [string]$Details,
+        [string]$Comments
+    )
+
+    $vulnNode = $Ckl.CHECKLIST.STIGS.iSTIG.VULN | Where-Object {
+        ($_.STIG_DATA | Where-Object {
+            $_.VULN_ATTRIBUTE -eq 'Vuln_Num' -and $_.ATTRIBUTE_DATA -eq $VulnID
+        })
+    }
+
+    if (-not $vulnNode) {
+        Write-Warning "$VulnID not found in CKL"
+        return $false
+    }
+
+    $vulnNode.STATUS = $Status
+    if ($Details)  { $vulnNode.FINDING_DETAILS = $Details }
+    if ($Comments) { $vulnNode.COMMENTS = $Comments }
+    return $true
+}
+
+function Save-STIGCKL {
+    param(
+        [Parameter(Mandatory)][xml]$Ckl,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    # STIG Viewer requires tab indentation and UTF-8 without BOM.
+    # Plain $ckl.Save() uses spaces and can add a BOM, which breaks import.
+    $settings = New-Object System.Xml.XmlWriterSettings
+    $settings.Indent = $true
+    $settings.IndentChars = "`t"
+    $settings.Encoding = [System.Text.UTF8Encoding]::new($false)
+
+    $writer = [System.Xml.XmlWriter]::Create($Path, $settings)
+    $Ckl.Save($writer)
+    $writer.Close()
+}
+
+function New-STIGCKL {
+    param(
+        [Parameter(Mandatory)][string]$TemplatePath,
+        [Parameter(Mandatory)][string]$SystemName,
+        [string]$OutputFolder = "$PSScriptRoot\Output"
+    )
+
+    if (-not (Test-Path $OutputFolder)) {
+        New-Item -Path $OutputFolder -ItemType Directory -Force | Out-Null
+    }
+
+    [xml]$ckl = Get-Content -Path $TemplatePath -Raw
+    $ckl.CHECKLIST.ASSET.HOST_NAME = $SystemName
+    $ckl.CHECKLIST.ASSET.HOST_FQDN = $SystemName
+
+    $outputPath = Join-Path $OutputFolder "$SystemName.ckl"
+    Save-STIGCKL -Ckl $ckl -Path $outputPath
+    Write-Host "  Created CKL: $outputPath" -ForegroundColor Green
+    return $outputPath
+}
+
+
+# =============================================================================
+# SECTION 2: CHECK HANDLERS
+# =============================================================================
+# Each handler receives -ComputerName and -Params (hashtable from config).
+# Each handler returns @{ Status = 'NotAFinding' or 'Open'; Details = '...' }
+# =============================================================================
+
+$CheckHandlers = @{
+
+    'RegistryValue' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Path, $Name, $ExpectedValue)
+            try {
+                $val = Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop
+                [PSCustomObject]@{ Found = $true; Value = $val.$Name; Match = ($val.$Name -eq $ExpectedValue) }
+            } catch {
+                [PSCustomObject]@{ Found = $false; Value = $null; Match = $false }
+            }
+        } -ArgumentList $Params.Path, $Params.Name, $Params.ExpectedValue
+
+        if     ($result.Match)        { @{ Status = 'NotAFinding'; Details = "$($Params.Path)\$($Params.Name) = $($result.Value)" } }
+        elseif (-not $result.Found)   { @{ Status = 'Open';        Details = "Registry key not found: $($Params.Path)\$($Params.Name)" } }
+        else                          { @{ Status = 'Open';        Details = "Expected: $($Params.ExpectedValue) | Found: $($result.Value)" } }
+    }
+
+    'SecurityPolicy' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Setting, $ExpectedValue)
+            $tmp = [System.IO.Path]::GetTempFileName()
+            secedit /export /cfg $tmp /quiet | Out-Null
+            $content = Get-Content $tmp; Remove-Item $tmp -Force
+            $line = $content | Where-Object { $_ -match "^\s*$Setting\s*=" }
+            if ($line) {
+                $actual = ($line -split '=',2)[1].Trim()
+                [PSCustomObject]@{ Found = $true; Value = $actual; Match = ($actual -eq $ExpectedValue) }
+            } else {
+                [PSCustomObject]@{ Found = $false; Value = $null; Match = $false }
+            }
+        } -ArgumentList $Params.Setting, $Params.ExpectedValue
+
+        if     ($result.Match)        { @{ Status = 'NotAFinding'; Details = "$($Params.Setting) = $($result.Value)" } }
+        elseif (-not $result.Found)   { @{ Status = 'Open';        Details = "Setting not found: $($Params.Setting)" } }
+        else                          { @{ Status = 'Open';        Details = "Expected: $($Params.ExpectedValue) | Found: $($result.Value)" } }
+    }
+
+    'SecurityPolicyGTE' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Setting)
+            $tmp = [System.IO.Path]::GetTempFileName()
+            secedit /export /cfg $tmp /quiet | Out-Null
+            $content = Get-Content $tmp; Remove-Item $tmp -Force
+            $line = $content | Where-Object { $_ -match "^\s*$Setting\s*=" }
+            if ($line) { [PSCustomObject]@{ Found = $true; Value = ($line -split '=',2)[1].Trim() } }
+            else       { [PSCustomObject]@{ Found = $false; Value = $null } }
+        } -ArgumentList $Params.Setting
+
+        if (-not $result.Found) { @{ Status = 'Open'; Details = "Setting not found: $($Params.Setting)" } }
+        else {
+            if ([int]$result.Value -ge [int]$Params.MinimumValue) {
+                @{ Status = 'NotAFinding'; Details = "$($Params.Setting) = $($result.Value) (min: $($Params.MinimumValue))" }
+            } else {
+                @{ Status = 'Open'; Details = "Expected >= $($Params.MinimumValue) | Found: $($result.Value)" }
+            }
+        }
+    }
+
+    'SecurityPolicyLTE' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Setting)
+            $tmp = [System.IO.Path]::GetTempFileName()
+            secedit /export /cfg $tmp /quiet | Out-Null
+            $content = Get-Content $tmp; Remove-Item $tmp -Force
+            $line = $content | Where-Object { $_ -match "^\s*$Setting\s*=" }
+            if ($line) { [PSCustomObject]@{ Found = $true; Value = ($line -split '=',2)[1].Trim() } }
+            else       { [PSCustomObject]@{ Found = $false; Value = $null } }
+        } -ArgumentList $Params.Setting
+
+        if (-not $result.Found) { @{ Status = 'Open'; Details = "Setting not found: $($Params.Setting)" } }
+        else {
+            $actual = [int]$result.Value
+            $excludeZ = $Params.ExcludeZero -eq 'true'
+            if ($excludeZ -and $actual -eq 0)              { @{ Status = 'Open'; Details = "$($Params.Setting) = 0 (not acceptable)" } }
+            elseif ($actual -le [int]$Params.MaximumValue)  { @{ Status = 'NotAFinding'; Details = "$($Params.Setting) = $actual (max: $($Params.MaximumValue))" } }
+            else                                            { @{ Status = 'Open'; Details = "Expected <= $($Params.MaximumValue) | Found: $actual" } }
+        }
+    }
+
+    'AuditPolicy' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Subcategory, $ExpectedValue)
+            $output = auditpol /get /subcategory:"$Subcategory" 2>&1
+            $line = $output | Where-Object { $_ -match $Subcategory }
+            if ($line) {
+                $actual = ($line -replace '.*\s{2,}','').Trim()
+                [PSCustomObject]@{ Found = $true; Value = $actual; Match = ($actual -match $ExpectedValue) }
+            } else {
+                [PSCustomObject]@{ Found = $false; Value = $null; Match = $false }
+            }
+        } -ArgumentList $Params.Subcategory, $Params.ExpectedValue
+
+        if     ($result.Match)      { @{ Status = 'NotAFinding'; Details = "$($Params.Subcategory) = $($result.Value)" } }
+        elseif (-not $result.Found) { @{ Status = 'Open';        Details = "Subcategory not found: $($Params.Subcategory)" } }
+        else                        { @{ Status = 'Open';        Details = "Expected: $($Params.ExpectedValue) | Found: $($result.Value)" } }
+    }
+
+    'UserRight' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Right)
+            $tmp = [System.IO.Path]::GetTempFileName()
+            secedit /export /cfg $tmp /quiet | Out-Null
+            $content = Get-Content $tmp; Remove-Item $tmp -Force
+            $line = $content | Where-Object { $_ -match "^\s*$Right\s*=" }
+            if ($line) { [PSCustomObject]@{ Found = $true; Value = ($line -split '=',2)[1].Trim() } }
+            else       { [PSCustomObject]@{ Found = $false; Value = $null } }
+        } -ArgumentList $Params.Right
+
+        if ($Params.AllowedSIDs -eq '') {
+            if (-not $result.Found -or $result.Value -eq '') {
+                @{ Status = 'NotAFinding'; Details = "$($Params.Right) is not assigned" }
+            } else {
+                @{ Status = 'Open'; Details = "$($Params.Right) assigned to: $($result.Value) | Should be empty" }
+            }
+        } else {
+            if (-not $result.Found) { @{ Status = 'Open'; Details = "User right not configured: $($Params.Right)" } }
+            else { @{ Status = 'Not_Reviewed'; Details = "Assigned to: $($result.Value) | Review against: $($Params.AllowedSIDs)" } }
+        }
+    }
+
+    'ServiceCheck' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($ServiceName)
+            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            if ($svc) {
+                $wmi = Get-WmiObject -Class Win32_Service -Filter "Name='$ServiceName'"
+                [PSCustomObject]@{ Found = $true; StartType = $wmi.StartMode }
+            } else {
+                [PSCustomObject]@{ Found = $false; StartType = $null }
+            }
+        } -ArgumentList $Params.ServiceName
+
+        if     (-not $result.Found)                                { @{ Status = 'NotAFinding'; Details = "Service not installed: $($Params.ServiceName)" } }
+        elseif ($result.StartType -eq $Params.ExpectedStartType)   { @{ Status = 'NotAFinding'; Details = "$($Params.ServiceName) = $($result.StartType)" } }
+        else                                                       { @{ Status = 'Open';        Details = "Expected: $($Params.ExpectedStartType) | Found: $($result.StartType)" } }
+    }
+
+    'WindowsFeature' = {
+        param($ComputerName, $Params)
+        $result = Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($FeatureName)
+            $f = Get-WindowsOptionalFeature -Online -FeatureName $FeatureName -ErrorAction SilentlyContinue
+            if ($f) { [PSCustomObject]@{ Found = $true; State = $f.State } }
+            else    { [PSCustomObject]@{ Found = $false; State = $null } }
+        } -ArgumentList $Params.FeatureName
+
+        $want = $Params.ShouldBeEnabled -eq 'true'
+        if (-not $result.Found) { @{ Status = 'NotAFinding'; Details = "Feature not present: $($Params.FeatureName)" } }
+        elseif ($want -and $result.State -eq 'Enabled')      { @{ Status = 'NotAFinding'; Details = "$($Params.FeatureName) is Enabled" } }
+        elseif (-not $want -and $result.State -eq 'Disabled') { @{ Status = 'NotAFinding'; Details = "$($Params.FeatureName) is Disabled" } }
+        else {
+            $exp = if ($want) { 'Enabled' } else { 'Disabled' }
+            @{ Status = 'Open'; Details = "Expected: $exp | Found: $($result.State)" }
+        }
+    }
+}
+
+
+# =============================================================================
+# SECTION 3: REMEDIATION HANDLERS
+# =============================================================================
+
+$RemediationHandlers = @{
+
+    'SetRegistryValue' = {
+        param($ComputerName, $Params)
+        Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Path, $Name, $Value, $Type)
+            if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+            Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -Force
+        } -ArgumentList $Params.Path, $Params.Name, $Params.Value, $Params.Type
+        "Set $($Params.Path)\$($Params.Name) = $($Params.Value)"
+    }
+
+    'SetServiceStartType' = {
+        param($ComputerName, $Params)
+        Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($ServiceName, $StartType)
+            Set-Service -Name $ServiceName -StartupType $StartType
+            if ($StartType -eq 'Disabled') {
+                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                if ($svc.Status -eq 'Running') { Stop-Service -Name $ServiceName -Force }
+            }
+        } -ArgumentList $Params.ServiceName, $Params.StartType
+        "Set $($Params.ServiceName) to $($Params.StartType)"
+    }
+
+    'DisableWindowsFeature' = {
+        param($ComputerName, $Params)
+        Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($FeatureName)
+            Disable-WindowsOptionalFeature -Online -FeatureName $FeatureName -NoRestart -ErrorAction Stop
+        } -ArgumentList $Params.FeatureName
+        "Disabled feature: $($Params.FeatureName)"
+    }
+
+    'SetAuditPolicy' = {
+        param($ComputerName, $Params)
+        Invoke-Command -ComputerName $ComputerName -ScriptBlock {
+            param($Subcategory, $Setting)
+            $argList = "/set /subcategory:`"$Subcategory`""
+            switch ($Setting) {
+                'success'         { $argList += ' /success:enable /failure:disable' }
+                'failure'         { $argList += ' /success:disable /failure:enable' }
+                'both'            { $argList += ' /success:enable /failure:enable' }
+                'success,failure' { $argList += ' /success:enable /failure:enable' }
+            }
+            cmd /c "auditpol $argList"
+        } -ArgumentList $Params.Subcategory, $Params.Setting
+        "Set audit: $($Params.Subcategory) = $($Params.Setting)"
+    }
+}
+
+
+# =============================================================================
+# SECTION 4: VULNERABILITY CONFIGURATION (JSON)
+# =============================================================================
+# Add more Vuln IDs by following the same pattern.
+# Most Windows 11 STIG findings are registry checks.
+# =============================================================================
+
+$VulnConfigJSON = @'
+{
+    "Vulnerabilities": {
+        "V-253285": {
+            "Title": "The Windows PowerShell 2.0 feature must be disabled on the system",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "WindowsFeature",
+            "CheckParams": { "FeatureName": "MicrosoftWindowsPowerShellV2", "ShouldBeEnabled": "false" },
+            "RemediationType": "DisableWindowsFeature",
+            "RemediationParams": { "FeatureName": "MicrosoftWindowsPowerShellV2" },
+            "FindingDetails": "PowerShell 2.0 feature is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253286": {
+            "Title": "The Server Message Block (SMB) v1 protocol must be disabled on the system",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "WindowsFeature",
+            "CheckParams": { "FeatureName": "SMB1Protocol", "ShouldBeEnabled": "false" },
+            "RemediationType": "DisableWindowsFeature",
+            "RemediationParams": { "FeatureName": "SMB1Protocol" },
+            "FindingDetails": "SMBv1 protocol feature is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253287": {
+            "Title": "The Server Message Block (SMB) v1 protocol must be disabled on the SMB server",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters", "Name": "SMB1", "ExpectedValue": 0 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters", "Name": "SMB1", "Value": 0, "Type": "DWord" },
+            "FindingDetails": "SMBv1 is disabled on the SMB server via registry.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253289": {
+            "Title": "The Secondary Logon service must be disabled on Windows 11",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "ServiceCheck",
+            "CheckParams": { "ServiceName": "seclogon", "ExpectedStartType": "Disabled" },
+            "RemediationType": "SetServiceStartType",
+            "RemediationParams": { "ServiceName": "seclogon", "StartType": "Disabled" },
+            "FindingDetails": "Secondary Logon service is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253297": {
+            "Title": "Windows 11 account lockout duration must be configured to 15 minutes or greater",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyGTE",
+            "CheckParams": { "Setting": "LockoutDuration", "MinimumValue": 15 },
+            "FindingDetails": "Account lockout duration is configured to 15 minutes or greater.",
+            "Comments": "Automated check"
+        },
+        "V-253298": {
+            "Title": "The number of allowed bad logon attempts must be configured to three or less",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyLTE",
+            "CheckParams": { "Setting": "LockoutBadCount", "MaximumValue": 3, "ExcludeZero": "true" },
+            "FindingDetails": "Account lockout threshold is 3 or fewer.",
+            "Comments": "Automated check"
+        },
+        "V-253299": {
+            "Title": "The period of time before the bad logon counter is reset must be configured to 15 minutes",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyGTE",
+            "CheckParams": { "Setting": "ResetLockoutCount", "MinimumValue": 15 },
+            "FindingDetails": "Bad logon counter reset is configured to 15 minutes or greater.",
+            "Comments": "Automated check"
+        },
+        "V-253300": {
+            "Title": "The password history must be configured to 24 passwords remembered",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyGTE",
+            "CheckParams": { "Setting": "PasswordHistorySize", "MinimumValue": 24 },
+            "FindingDetails": "Password history is configured to 24 or more passwords remembered.",
+            "Comments": "Automated check"
+        },
+        "V-253301": {
+            "Title": "The maximum password age must be configured to 60 days or less",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyLTE",
+            "CheckParams": { "Setting": "MaximumPasswordAge", "MaximumValue": 60, "ExcludeZero": "true" },
+            "FindingDetails": "Maximum password age is 60 days or less.",
+            "Comments": "Automated check"
+        },
+        "V-253302": {
+            "Title": "The minimum password age must be configured to at least 1 day",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyGTE",
+            "CheckParams": { "Setting": "MinimumPasswordAge", "MinimumValue": 1 },
+            "FindingDetails": "Minimum password age is 1 day or more.",
+            "Comments": "Automated check"
+        },
+        "V-253303": {
+            "Title": "Passwords must, at a minimum, be 14 characters",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicyGTE",
+            "CheckParams": { "Setting": "MinimumPasswordLength", "MinimumValue": 14 },
+            "FindingDetails": "Minimum password length is 14 or more characters.",
+            "Comments": "Automated check"
+        },
+        "V-253304": {
+            "Title": "The built-in Microsoft password complexity filter must be enabled",
+            "Severity": "medium",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicy",
+            "CheckParams": { "Setting": "PasswordComplexity", "ExpectedValue": "1" },
+            "FindingDetails": "Password complexity is enabled.",
+            "Comments": "Automated check"
+        },
+        "V-253305": {
+            "Title": "Reversible password encryption must be disabled",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicy",
+            "CheckParams": { "Setting": "ClearTextPassword", "ExpectedValue": "0" },
+            "FindingDetails": "Reversible password encryption is disabled.",
+            "Comments": "Automated check"
+        },
+        "V-253306": {
+            "Title": "The system must be configured to audit Account Logon - Credential Validation failures",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "AuditPolicy",
+            "CheckParams": { "Subcategory": "Credential Validation", "ExpectedValue": "Failure" },
+            "RemediationType": "SetAuditPolicy",
+            "RemediationParams": { "Subcategory": "Credential Validation", "Setting": "both" },
+            "FindingDetails": "Credential Validation auditing includes Failure.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253307": {
+            "Title": "The system must be configured to audit Account Logon - Credential Validation successes",
+            "Severity": "medium",
+            "Action": "CheckAndRemediate",
+            "CheckType": "AuditPolicy",
+            "CheckParams": { "Subcategory": "Credential Validation", "ExpectedValue": "Success" },
+            "RemediationType": "SetAuditPolicy",
+            "RemediationParams": { "Subcategory": "Credential Validation", "Setting": "both" },
+            "FindingDetails": "Credential Validation auditing includes Success.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253370": {
+            "Title": "Credential Guard must be running on Windows 11 domain-joined systems",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeviceGuard", "Name": "LsaCfgFlags", "ExpectedValue": 1 },
+            "FindingDetails": "Credential Guard is enabled via registry.",
+            "Comments": "Automated check"
+        },
+        "V-253382": {
+            "Title": "Solicited Remote Assistance must not be allowed",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "Name": "fAllowToGetHelp", "ExpectedValue": 0 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", "Name": "fAllowToGetHelp", "Value": 0, "Type": "DWord" },
+            "FindingDetails": "Solicited Remote Assistance is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253386": {
+            "Title": "Autoplay must be turned off for non-volume devices",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer", "Name": "NoAutoplayfornonVolume", "ExpectedValue": 1 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer", "Name": "NoAutoplayfornonVolume", "Value": 1, "Type": "DWord" },
+            "FindingDetails": "Autoplay for non-volume devices is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253387": {
+            "Title": "The default autorun behavior must be configured to prevent autorun commands",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "Name": "NoAutorun", "ExpectedValue": 1 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "Name": "NoAutorun", "Value": 1, "Type": "DWord" },
+            "FindingDetails": "Default autorun behavior is set to prevent autorun commands.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253388": {
+            "Title": "Autoplay must be disabled for all drives",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "Name": "NoDriveTypeAutoRun", "ExpectedValue": 255 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "Name": "NoDriveTypeAutoRun", "Value": 255, "Type": "DWord" },
+            "FindingDetails": "Autoplay is disabled for all drives (NoDriveTypeAutoRun = 255).",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253411": {
+            "Title": "The Windows Installer feature Always install with elevated privileges must be disabled",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer", "Name": "AlwaysInstallElevated", "ExpectedValue": 0 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer", "Name": "AlwaysInstallElevated", "Value": 0, "Type": "DWord" },
+            "FindingDetails": "Always install with elevated privileges is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253416": {
+            "Title": "The Windows Remote Management (WinRM) client must not use Basic authentication",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WinRM\\Client", "Name": "AllowBasic", "ExpectedValue": 0 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WinRM\\Client", "Name": "AllowBasic", "Value": 0, "Type": "DWord" },
+            "FindingDetails": "WinRM client Basic authentication is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253418": {
+            "Title": "The Windows Remote Management (WinRM) service must not use Basic authentication",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WinRM\\Service", "Name": "AllowBasic", "ExpectedValue": 0 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WinRM\\Service", "Name": "AllowBasic", "Value": 0, "Type": "DWord" },
+            "FindingDetails": "WinRM service Basic authentication is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253452": {
+            "Title": "Anonymous SID/Name translation must not be allowed",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "SecurityPolicy",
+            "CheckParams": { "Setting": "LSAAnonymousNameLookup", "ExpectedValue": "0" },
+            "FindingDetails": "Anonymous SID/Name translation is disabled.",
+            "Comments": "Automated check"
+        },
+        "V-253453": {
+            "Title": "Anonymous enumeration of SAM accounts must not be allowed",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "RestrictAnonymousSAM", "ExpectedValue": 1 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "RestrictAnonymousSAM", "Value": 1, "Type": "DWord" },
+            "FindingDetails": "Anonymous enumeration of SAM accounts is restricted.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253454": {
+            "Title": "Anonymous enumeration of shares must be restricted",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "RestrictAnonymous", "ExpectedValue": 1 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "RestrictAnonymous", "Value": 1, "Type": "DWord" },
+            "FindingDetails": "Anonymous enumeration of shares is restricted.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253461": {
+            "Title": "The system must be configured to prevent the storage of the LAN Manager hash of passwords",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "NoLMHash", "ExpectedValue": 1 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "NoLMHash", "Value": 1, "Type": "DWord" },
+            "FindingDetails": "LAN Manager hash storage is disabled.",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253462": {
+            "Title": "The LanMan authentication level must be set to send NTLMv2 response only and refuse LM and NTLM",
+            "Severity": "high",
+            "Action": "CheckAndRemediate",
+            "CheckType": "RegistryValue",
+            "CheckParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "LmCompatibilityLevel", "ExpectedValue": 5 },
+            "RemediationType": "SetRegistryValue",
+            "RemediationParams": { "Path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa", "Name": "LmCompatibilityLevel", "Value": 5, "Type": "DWord" },
+            "FindingDetails": "LanMan authentication level is set to 5 (NTLMv2 only, refuse LM and NTLM).",
+            "Comments": "Automated check and remediation"
+        },
+        "V-253481": {
+            "Title": "The Act as part of the operating system user right must not be assigned to any groups or accounts",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "UserRight",
+            "CheckParams": { "Right": "SeTcbPrivilege", "AllowedSIDs": "" },
+            "FindingDetails": "SeTcbPrivilege is not assigned to any accounts.",
+            "Comments": "Automated check"
+        },
+        "V-253486": {
+            "Title": "The Create a token object user right must not be assigned to any groups or accounts",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "UserRight",
+            "CheckParams": { "Right": "SeCreateTokenPrivilege", "AllowedSIDs": "" },
+            "FindingDetails": "SeCreateTokenPrivilege is not assigned to any accounts.",
+            "Comments": "Automated check"
+        },
+        "V-253490": {
+            "Title": "The Debug programs user right must only be assigned to the Administrators group",
+            "Severity": "high",
+            "Action": "CheckOnly",
+            "CheckType": "UserRight",
+            "CheckParams": { "Right": "SeDebugPrivilege", "AllowedSIDs": "*S-1-5-32-544" },
+            "FindingDetails": "SeDebugPrivilege is only assigned to Administrators.",
+            "Comments": "Automated check - manual review of assigned accounts"
+        }
+    }
+}
+'@
+
+$config = $VulnConfigJSON | ConvertFrom-Json
+
+
+# =============================================================================
+# SECTION 5: MAIN SCAN LOOP
+# =============================================================================
+
+$allResults = [System.Collections.ArrayList]::new()
+
+foreach ($computer in $ComputerName) {
+    Write-Host "`n========================================" -ForegroundColor Cyan
+    Write-Host "  Scanning $computer" -ForegroundColor Cyan
+    Write-Host "========================================" -ForegroundColor Cyan
+
+    $cklPath = New-STIGCKL -TemplatePath $TemplatePath -SystemName $computer -OutputFolder $OutputFolder
+    [xml]$ckl = Get-Content -Path $cklPath -Raw
+
+    foreach ($vulnId in $config.Vulnerabilities.PSObject.Properties.Name) {
+        $vuln = $config.Vulnerabilities.$vulnId
+        $status  = $null
+        $details = $null
+
+        switch ($vuln.Action) {
+            'Skip' {
+                $status  = 'Not_Reviewed'
+                $details = "Skipped: $($vuln.SkipReason)"
+            }
+            'NotApplicable' {
+                $status  = 'Not_Applicable'
+                $details = $vuln.NotApplicableReason
+            }
+            { $_ -in 'CheckOnly','CheckAndRemediate' } {
+                $handler = $CheckHandlers[$vuln.CheckType]
+                if (-not $handler) {
+                    $status = 'Not_Reviewed'; $details = "No handler for: $($vuln.CheckType)"; break
+                }
+
+                $paramsHash = @{}
+                $vuln.CheckParams.PSObject.Properties | ForEach-Object {
+                    $paramsHash[$_.Name] = $_.Value
+                }
+
+                try {
+                    $result = & $handler -ComputerName $computer -Params $paramsHash
+                    $status = $result.Status
+                    $details = if ($result.Status -eq 'NotAFinding') { $vuln.FindingDetails } else { $result.Details }
+
+                    if ($Remediate -and $vuln.Action -eq 'CheckAndRemediate' -and $result.Status -eq 'Open') {
+                        $remHandler = $RemediationHandlers[$vuln.RemediationType]
+                        if ($remHandler) {
+                            $remParams = @{}
+                            $vuln.RemediationParams.PSObject.Properties | ForEach-Object {
+                                $remParams[$_.Name] = $_.Value
+                            }
+                            try {
+                                $remResult = & $remHandler -ComputerName $computer -Params $remParams
+                                Write-Host "    REMEDIATED: $remResult" -ForegroundColor Yellow
+                                $recheck = & $handler -ComputerName $computer -Params $paramsHash
+                                $status = $recheck.Status
+                                $details = if ($recheck.Status -eq 'NotAFinding') { "REMEDIATED: $remResult" } else { "REMEDIATION FAILED: $($recheck.Details)" }
+                            } catch {
+                                $details = "REMEDIATION ERROR: $($_.Exception.Message)"
+                            }
+                        }
+                    }
+                } catch {
+                    $status = 'Not_Reviewed'; $details = "ERROR: $($_.Exception.Message)"
+                }
+            }
+        }
+
+        Update-STIGCKL -Ckl $ckl -VulnID $vulnId -Status $status -Details $details `
+                       -Comments "Scanned $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+
+        [void]$allResults.Add([PSCustomObject]@{
+            Computer = $computer; VulnID = $vulnId; Title = $vuln.Title
+            Severity = $vuln.Severity; Status = $status; Details = $details
+            CanRemediate = ($vuln.Action -eq 'CheckAndRemediate' -and $status -eq 'Open')
+        })
+
+        $color = switch ($status) {
+            'Open' { 'Red' } 'NotAFinding' { 'Green' } 'Not_Applicable' { 'DarkGray' } default { 'Yellow' }
+        }
+        Write-Host "  $vulnId : $status" -ForegroundColor $color
+    }
+
+    Save-STIGCKL -Ckl $ckl -Path $cklPath
+    Write-Host "`n  CKL saved: $cklPath" -ForegroundColor Green
+}
+
+# Export CSV
+if (-not (Test-Path $OutputFolder)) {
+    New-Item -Path $OutputFolder -ItemType Directory -Force | Out-Null
+}
+$csvPath = Join-Path $OutputFolder "ScanResults_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+$allResults | Export-Csv -Path $csvPath -NoTypeInformation
+Write-Host "`nCSV saved: $csvPath" -ForegroundColor Green
+
+# Summary
+Write-Host "`n=== SUMMARY ===" -ForegroundColor Cyan
+$allResults | Group-Object Status | ForEach-Object {
+    $color = switch ($_.Name) { 'Open' { 'Red' } 'NotAFinding' { 'Green' } 'Not_Applicable' { 'DarkGray' } default { 'Yellow' } }
+    Write-Host "  $($_.Name): $($_.Count)" -ForegroundColor $color
+}
+$remCount = ($allResults | Where-Object { $_.CanRemediate }).Count
+if ($remCount -gt 0 -and -not $Remediate) {
+    Write-Host "`n  $remCount findings can be auto-fixed. Run with -Remediate to fix." -ForegroundColor Yellow
+}
